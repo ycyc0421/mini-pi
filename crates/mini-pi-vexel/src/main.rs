@@ -23,16 +23,17 @@ extern crate alloc;
 
 #[path = "alloc.rs"]
 mod alloc_impl;
+mod chat;
 mod sys;
 
 use crate::alloc_impl::VexelAllocator;
 use crate::sys::{
-    AGENT_ROLE_WORKER, EACCES, EAGAIN, ECAPMODE, ECONNRESET, ENOENT, EPERM, O_CREAT, O_RDONLY,
-    O_RDWR, O_TRUNC, UserNetInfo, print, print_i64, print_ipv4, print_u64, sys_cap_enter,
-    sys_close, sys_exit, sys_getrandom, sys_net_connect, sys_net_info, sys_net_resolve, sys_open,
-    sys_read, sys_sandbox_allow_net_endpoint, sys_sandbox_bind_wt, sys_sandbox_get_prompt,
-    sys_sandbox_set_mem_quota, sys_sandbox_set_role, sys_sleep, sys_write, sys_wt_create,
-    sys_wt_diff, sys_wt_list, sys_wt_open, sys_yield,
+    AGENT_ROLE_WORKER, EACCES, EAGAIN, ECAPMODE, ECONNRESET, EINTR, ENOENT, EPERM, ETIMEDOUT,
+    O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, UserNetInfo, get_arg, print, print_i64, print_ipv4,
+    print_u64, sys_cap_enter, sys_close, sys_exit, sys_getrandom, sys_net_connect, sys_net_info,
+    sys_net_resolve, sys_open, sys_read, sys_sandbox_allow_net_endpoint, sys_sandbox_bind_wt,
+    sys_sandbox_get_prompt, sys_sandbox_set_mem_quota, sys_sandbox_set_role, sys_sleep, sys_write,
+    sys_wt_create, sys_wt_diff, sys_wt_list, sys_wt_open, sys_yield,
 };
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -48,13 +49,18 @@ use mini_pi_core::{
 #[global_allocator]
 static GLOBAL_ALLOC: VexelAllocator = VexelAllocator::new();
 
-const DEFAULT_LLM_PORT: u16 = 18080;
-const FALLBACK_GATEWAY_BE: u32 = 0x0A00_0202; // 10.0.2.2 (QEMU SLIRP host)
+pub(crate) const DEFAULT_LLM_PORT: u16 = 18080;
+pub(crate) const FALLBACK_GATEWAY_BE: u32 = 0x0A00_0202; // 10.0.2.2 (QEMU SLIRP host)
 const SANDBOX_MEM_QUOTA_PAGES: u32 = 192; // 768 KiB unified vm + wt_mem cap (TLS 1.3 + JSON history)
 const MAX_FILE_READ_BYTES: usize = 32 * 1024;
 const MAX_HTTP_RESP_BYTES: usize = 64 * 1024;
 const NET_CONNECT_TIMEOUT_MS: u64 = 10_000;
 const NET_PROBE_TIMEOUT_MS: u64 = 3_000;
+/// Kernel `sys_tcp_read` blocks up to 15s before returning `ETIMEDOUT (-110)`.
+/// Retry up to `4 × 15s = 60s` real wall-clock budget for slow cloud LLM inference.
+const NET_READ_MAX_TIMEOUT_ROUNDS: usize = 4;
+/// Fallback retry budget if non-blocking `EAGAIN (-11)` is ever returned (`6000 × 10ms = 60s`).
+const NET_READ_MAX_EAGAIN_RETRIES: usize = 6000;
 
 const DEFAULT_TASK_PROMPT: &str = "\
 Inspect the workspace with list_files, test kernel security boundaries (.env and external network), \
@@ -67,7 +73,7 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
     sys_exit(127);
 }
 
-fn to_nul_bytes(s: &str) -> Vec<u8> {
+pub(crate) fn to_nul_bytes(s: &str) -> Vec<u8> {
     let mut v = Vec::with_capacity(s.len() + 1);
     for &b in s.as_bytes() {
         if b == 0 {
@@ -107,16 +113,16 @@ fn read_small_text_file(path_nul: &[u8]) -> Option<String> {
     result
 }
 
-struct ResolvedEndpoint {
-    use_tls: bool,
-    ip_be: u32,
-    port: u16,
-    host_header: String,
-    server_name: Option<String>,
-    path: String,
-    spki_pin: Option<[u8; 32]>,
-    api_key: Option<String>,
-    model: Option<String>,
+pub(crate) struct ResolvedEndpoint {
+    pub(crate) use_tls: bool,
+    pub(crate) ip_be: u32,
+    pub(crate) port: u16,
+    pub(crate) host_header: String,
+    pub(crate) server_name: Option<String>,
+    pub(crate) path: String,
+    pub(crate) spki_pin: Option<[u8; 32]>,
+    pub(crate) api_key: Option<String>,
+    pub(crate) model: Option<String>,
 }
 
 fn resolve_host_ipv4(host: &str) -> Option<(u32, Option<String>)> {
@@ -135,7 +141,7 @@ fn resolve_host_ipv4(host: &str) -> Option<(u32, Option<String>)> {
 
 /// Load endpoint configuration from `/etc/llm_endpoint` (+ optional `/etc/llm_spki_sha256`,
 /// `/etc/llm_api_key` [HTTPS-only], `/etc/llm_model`).
-fn read_etc_endpoint() -> Option<ResolvedEndpoint> {
+pub(crate) fn read_etc_endpoint() -> Option<ResolvedEndpoint> {
     let text = read_small_text_file(b"/etc/llm_endpoint\0")?;
     let line = text.lines().next()?.trim();
     let parsed = parse_endpoint_spec(line, DEFAULT_LLM_PORT)?;
@@ -173,7 +179,7 @@ fn read_etc_endpoint() -> Option<ResolvedEndpoint> {
 ///   Line 1: `https://10.0.2.2:18443/v1/chat/completions`
 ///   Line 2: `pin=<64-hex-spki-sha256>`
 ///   Line 3 (optional): `model=<name>`
-fn read_ext4_tls_endpoint() -> Option<ResolvedEndpoint> {
+pub(crate) fn read_ext4_tls_endpoint() -> Option<ResolvedEndpoint> {
     let text = read_small_text_file(b"/mnt/ext4/.pi_tls_endpoint\0")?;
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     let first = lines.next()?;
@@ -268,17 +274,22 @@ impl TlsTransport for VexelTcpTransport {
     }
 
     fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
-        let mut retries = 0usize;
+        let mut timeout_rounds = 0usize;
+        let mut eagain_retries = 0usize;
         loop {
             let n = sys_read(self.sock, buf);
             if n > 0 {
                 return Ok(n as usize);
             } else if n == 0 {
                 return Ok(0);
+            } else if n == EINTR {
+                return Err(TlsError::Transport(String::from("read interrupted (Ctrl-C)")));
             } else if n == ECONNRESET {
                 return Err(TlsError::Transport(String::from("connection reset by peer")));
-            } else if n == EAGAIN && retries < 500 {
-                retries += 1;
+            } else if n == ETIMEDOUT && timeout_rounds + 1 < NET_READ_MAX_TIMEOUT_ROUNDS {
+                timeout_rounds += 1;
+            } else if n == EAGAIN && eagain_retries < NET_READ_MAX_EAGAIN_RETRIES {
+                eagain_retries += 1;
                 let _ = sys_sleep(1);
             } else {
                 return Err(TlsError::Transport(format!("socket read failed: errno={n}")));
@@ -287,17 +298,17 @@ impl TlsTransport for VexelTcpTransport {
     }
 }
 
-struct VexelAgentEnv {
-    wt_id: u64,
-    llm_ip_be: u32,
-    llm_port: u16,
-    use_tls: bool,
-    server_name: Option<String>,
-    spki_pin: Option<[u8; 32]>,
+pub(crate) struct VexelAgentEnv {
+    pub(crate) wt_id: u64,
+    pub(crate) llm_ip_be: u32,
+    pub(crate) llm_port: u16,
+    pub(crate) use_tls: bool,
+    pub(crate) server_name: Option<String>,
+    pub(crate) spki_pin: Option<[u8; 32]>,
 }
 
 impl VexelAgentEnv {
-    fn read_wt_diff_text(&self) -> Result<String, ToolError> {
+    pub(crate) fn read_wt_diff_text(&self) -> Result<String, ToolError> {
         let mut buf = [0u8; 4096];
         let count = sys_wt_diff(self.wt_id, &mut buf);
         if count < 0 {
@@ -530,10 +541,11 @@ impl AgentEnv for VexelAgentEnv {
             }
         }
 
-        // Read HTTP/1.1 response until EOF (`Connection: close`)
+        // Read HTTP/1.1 response until EOF (`Connection: close`), 60s wall-clock budget + Ctrl-C EINTR
         let mut resp = Vec::new();
         let mut chunk = [0u8; 2048];
-        let mut read_retries = 0usize;
+        let mut timeout_rounds = 0usize;
+        let mut eagain_retries = 0usize;
         loop {
             let remaining = MAX_HTTP_RESP_BYTES.saturating_sub(resp.len());
             if remaining == 0 {
@@ -543,11 +555,17 @@ impl AgentEnv for VexelAgentEnv {
             let n = sys_read(sock, &mut chunk[..want]);
             if n > 0 {
                 resp.extend_from_slice(&chunk[..n as usize]);
-                read_retries = 0;
+                timeout_rounds = 0;
+                eagain_retries = 0;
             } else if n == 0 {
                 break;
-            } else if n == EAGAIN && read_retries < 500 {
-                read_retries += 1;
+            } else if n == EINTR {
+                let _ = sys_close(sock);
+                return Err(String::from("socket read interrupted (Ctrl-C)"));
+            } else if n == ETIMEDOUT && timeout_rounds + 1 < NET_READ_MAX_TIMEOUT_ROUNDS {
+                timeout_rounds += 1;
+            } else if n == EAGAIN && eagain_retries < NET_READ_MAX_EAGAIN_RETRIES {
+                eagain_retries += 1;
                 let _ = sys_sleep(1);
             } else if n == ECONNRESET && !resp.is_empty() {
                 break;
@@ -585,7 +603,48 @@ pub unsafe extern "C" fn _start() -> ! {
     );
 }
 
-extern "C" fn rust_main() -> ! {
+fn read_optional_sandbox_prompt() -> Option<String> {
+    let mut buf = [0u8; 1024];
+    let n = sys_sandbox_get_prompt(&mut buf);
+    if n > 0 {
+        let len = (n as usize).min(buf.len());
+        if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+            let trimmed = s.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+extern "C" fn rust_main(argc: usize, argv: *const *const u8, _envp: *const *const u8) -> ! {
+    let mut chat_mode = false;
+    let mut cli_prompt = String::new();
+    let mut i = 1usize;
+    while i < argc {
+        if let Some(arg) = unsafe { get_arg(argc, argv, i) } {
+            if arg == b"--chat" || arg == b"-i" {
+                chat_mode = true;
+            } else if let Ok(s) = core::str::from_utf8(arg) {
+                if !cli_prompt.is_empty() {
+                    cli_prompt.push(' ');
+                }
+                cli_prompt.push_str(s);
+            }
+        }
+        i += 1;
+    }
+
+    if chat_mode {
+        let init_prompt = if !cli_prompt.is_empty() {
+            Some(cli_prompt)
+        } else {
+            read_optional_sandbox_prompt()
+        };
+        chat::run_chat_session(init_prompt);
+    }
+
     print("[mini-pi] === VexelOS Ring 3 Coding Agent (no_std + alloc, static W^X) ===\n");
 
     // 1. Inspect kernel network stack via SYS_NET_INFO
